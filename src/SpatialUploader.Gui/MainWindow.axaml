@@ -1,0 +1,222 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:SpatialUploader.Gui.ViewModels"
+        xmlns:models="using:SpatialUploader.Core.Models"
+        x:Class="SpatialUploader.Gui.MainWindow"
+        x:DataType="vm:MainWindowViewModel"
+        Title="Spatial DBMS Uploader"
+        Width="960"
+        Height="740"
+        MinWidth="760"
+        MinHeight="560"
+        WindowStartupLocation="CenterScreen">
+
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="20" Spacing="16">
+
+            <!-- Header -->
+            <StackPanel Spacing="2">
+                <TextBlock Text="Spatial DBMS Uploader"
+                           FontSize="22"
+                           FontWeight="Bold" />
+                <TextBlock Text="High-throughput streaming upload from GeoPackage, Shapefile, GeoJSON, and CSV into PostGIS &amp; SQL Server"
+                           FontSize="12"
+                           Opacity="0.7" />
+            </StackPanel>
+
+            <!-- Card 1: Database Connection -->
+            <Border Classes="card">
+                <StackPanel Spacing="12">
+                    <TextBlock Text="1. Database Connection" Classes="section-title" />
+
+                    <Grid ColumnDefinitions="180,16,*,16,180">
+                        <StackPanel Grid.Column="0">
+                            <TextBlock Text="Provider" Classes="field-label" />
+                            <ComboBox HorizontalAlignment="Stretch"
+                                      ItemsSource="{Binding AvailableProviders}"
+                                      SelectedItem="{Binding SelectedProvider}"
+                                      IsEnabled="{Binding !IsBusy}" />
+                        </StackPanel>
+
+                        <StackPanel Grid.Column="2">
+                            <TextBlock Text="Target Table (optional schema.table)" Classes="field-label" />
+                            <TextBox Text="{Binding TableName}"
+                                     Watermark="e.g. public.roads or dbo.roads"
+                                     IsEnabled="{Binding !IsBusy}" />
+                        </StackPanel>
+
+                        <StackPanel Grid.Column="4">
+                            <TextBlock Text="Write Mode" Classes="field-label" />
+                            <ComboBox HorizontalAlignment="Stretch"
+                                      ItemsSource="{Binding AvailableModes}"
+                                      SelectedItem="{Binding SelectedMode}"
+                                      IsEnabled="{Binding !IsBusy}" />
+                        </StackPanel>
+                    </Grid>
+
+                    <StackPanel>
+                        <TextBlock Text="Connection String" Classes="field-label" />
+                        <Grid ColumnDefinitions="*,8,Auto,8,Auto">
+                            <TextBox Grid.Column="0"
+                                     Text="{Binding ConnectionString}"
+                                     PasswordChar="{Binding ConnectionPasswordChar}"
+                                     Watermark="{Binding ConnectionStringWatermark}"
+                                     IsEnabled="{Binding !IsBusy}" />
+
+                            <ToggleButton Grid.Column="2"
+                                          Content="Show"
+                                          IsChecked="{Binding ShowConnectionString}"
+                                          VerticalAlignment="Stretch" />
+
+                            <Button Grid.Column="4"
+                                    Content="Test Connection"
+                                    Command="{Binding TestConnectionCommand}"
+                                    VerticalAlignment="Stretch" />
+                        </Grid>
+                    </StackPanel>
+
+                    <DockPanel LastChildFill="True">
+                        <TextBlock Text="Status: "
+                                   FontWeight="SemiBold"
+                                   FontSize="12"
+                                   Opacity="0.75"
+                                   DockPanel.Dock="Left" />
+                        <TextBlock Text="{Binding ConnectionStatus}"
+                                   FontSize="12"
+                                   TextWrapping="Wrap" />
+                    </DockPanel>
+                </StackPanel>
+            </Border>
+
+            <!-- Card 2: Data Source -->
+            <Border Classes="card">
+                <StackPanel Spacing="12">
+                    <TextBlock Text="2. Data Source &amp; Processing Options" Classes="section-title" />
+
+                    <StackPanel>
+                        <TextBlock Text="Spatial Input File (.gpkg, .shp, .geojson, .csv)" Classes="field-label" />
+                        <Grid ColumnDefinitions="*,8,Auto">
+                            <TextBox Grid.Column="0"
+                                     Text="{Binding InputFilePath}"
+                                     Watermark="Choose a vector spatial dataset..."
+                                     IsReadOnly="True" />
+                            <Button Grid.Column="2"
+                                    Content="Browse..."
+                                    Click="OnBrowseInputFileClick"
+                                    IsEnabled="{Binding !IsBusy}" />
+                        </Grid>
+                    </StackPanel>
+
+                    <Grid ColumnDefinitions="*,16,220">
+                        <StackPanel Grid.Column="0">
+                            <TextBlock Text="Layer" Classes="field-label" />
+                            <ComboBox HorizontalAlignment="Stretch"
+                                      ItemsSource="{Binding Layers}"
+                                      SelectedItem="{Binding SelectedLayer}"
+                                      IsEnabled="{Binding !IsBusy}">
+                                <ComboBox.ItemTemplate>
+                                    <DataTemplate x:DataType="models:LayerMetadata">
+                                        <TextBlock Text="{Binding Name}" />
+                                    </DataTemplate>
+                                </ComboBox.ItemTemplate>
+                            </ComboBox>
+                        </StackPanel>
+
+                        <StackPanel Grid.Column="2">
+                            <TextBlock Text="Target SRID (optional EPSG)" Classes="field-label" />
+                            <TextBox Text="{Binding TargetSridText}"
+                                     Watermark="e.g. 4326 or 3857"
+                                     IsEnabled="{Binding !IsBusy}" />
+                        </StackPanel>
+                    </Grid>
+
+                    <!-- Schema / SRID / Feature Count Preview -->
+                    <Border CornerRadius="6"
+                            Padding="12"
+                            BorderThickness="1"
+                            BorderBrush="{DynamicResource SystemControlForegroundBaseLowBrush}"
+                            Background="{DynamicResource SystemControlBackgroundBaseLowBrush}">
+                        <TextBlock Text="{Binding LayerPreviewText}"
+                                   FontFamily="Consolas,Menlo,DejaVu Sans Mono,monospace"
+                                   FontSize="12"
+                                   TextWrapping="Wrap" />
+                    </Border>
+
+                    <StackPanel>
+                        <TextBlock Text="Error Log CSV Path (optional)" Classes="field-label" />
+                        <Grid ColumnDefinitions="*,8,Auto">
+                            <TextBox Grid.Column="0"
+                                     Text="{Binding ErrorLogPath}"
+                                     Watermark="Optional path to save skipped/invalid feature errors (.csv)"
+                                     IsEnabled="{Binding !IsBusy}" />
+                            <Button Grid.Column="2"
+                                    Content="Save As..."
+                                    Click="OnBrowseErrorLogClick"
+                                    IsEnabled="{Binding !IsBusy}" />
+                        </Grid>
+                    </StackPanel>
+
+                    <StackPanel Orientation="Horizontal" Spacing="24">
+                        <CheckBox Content="Auto-repair invalid geometries (GeometryFixer)"
+                                  IsChecked="{Binding FixInvalidGeometries}"
+                                  IsEnabled="{Binding !IsBusy}" />
+                        <CheckBox Content="Skip spatial index creation"
+                                  IsChecked="{Binding SkipSpatialIndex}"
+                                  IsEnabled="{Binding !IsBusy}" />
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+
+            <!-- Card 3: Execution & Logs -->
+            <Border Classes="card">
+                <StackPanel Spacing="12">
+                    <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock Grid.Column="0"
+                                   Text="3. Execution &amp; Logs"
+                                   Classes="section-title"
+                                   VerticalAlignment="Center" />
+                        <Button Grid.Column="1"
+                                Content="Clear Log"
+                                Command="{Binding ClearLogsCommand}"
+                                FontSize="12"
+                                Padding="10,4" />
+                    </Grid>
+
+                    <StackPanel Orientation="Horizontal" Spacing="10">
+                        <Button Content="Start Upload"
+                                Classes="accent"
+                                Command="{Binding StartUploadCommand}"
+                                Padding="20,8"
+                                FontWeight="SemiBold" />
+                        <Button Content="Cancel"
+                                Command="{Binding CancelUploadCommand}"
+                                Padding="16,8" />
+                    </StackPanel>
+
+                    <StackPanel Spacing="6">
+                        <ProgressBar Minimum="0"
+                                     Maximum="100"
+                                     Value="{Binding ProgressValue}"
+                                     IsIndeterminate="{Binding IsProgressIndeterminate}"
+                                     Height="10" />
+                        <TextBlock Text="{Binding ProgressStatus}"
+                                   FontFamily="Consolas,Menlo,DejaVu Sans Mono,monospace"
+                                   FontSize="12"
+                                   FontWeight="SemiBold" />
+                    </StackPanel>
+
+                    <TextBox Text="{Binding LogText, Mode=OneWay}"
+                             IsReadOnly="True"
+                             AcceptsReturn="True"
+                             TextWrapping="Wrap"
+                             FontFamily="Consolas,Menlo,DejaVu Sans Mono,monospace"
+                             FontSize="12"
+                             MinHeight="160"
+                             MaxHeight="240"
+                             ScrollViewer.VerticalScrollBarVisibility="Auto" />
+                </StackPanel>
+            </Border>
+
+        </StackPanel>
+    </ScrollViewer>
+</Window>
