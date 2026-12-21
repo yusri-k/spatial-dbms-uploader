@@ -148,4 +148,51 @@ public sealed class ValidatorTests
         Assert.Equal(8, result.Error!.SourceFid);
         Assert.Equal("Reprojection", result.Error.Stage);
     }
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("", false)]
+    [InlineData("   ", false)]
+    [InlineData("None", false)]
+    [InlineData("none", false)]
+    [InlineData("Unknown", false)]
+    [InlineData("wkbNone", false)]
+    [InlineData("WKBNONE", false)]
+    [InlineData("Point", true)]
+    [InlineData("Polygon", true)]
+    [InlineData("MultiLineString", true)]
+    [InlineData("Geometry", true)]
+    public void LayerMetadata_HasGeometry_EvaluatesGeometryTypeCorrectly(string? geometryType, bool expected)
+    {
+        var metadata = new LayerMetadata("tbl", geometryType!, null, 10, []);
+
+        Assert.Equal(expected, metadata.HasGeometry);
+    }
+
+    [Fact]
+    public void ValidateAndTransform_NonSpatialLayerWithNullGeometry_PassesWithoutError()
+    {
+        var nonSpatialMetadata = CreateMetadata(srid: null, geomType: "None");
+        Assert.False(nonSpatialMetadata.HasGeometry);
+
+        var feature = new SpatialFeature(
+            SourceFid: 12,
+            Geometry: null,
+            Attributes: new Dictionary<string, object?> { ["name"] = "attribute_only_row" });
+
+        var options = new UploadOptions
+        {
+            FixInvalidGeometries = false,
+            TargetSrid = 3857
+        };
+
+        ValidationResult result = _validator.ValidateAndTransform(feature, nonSpatialMetadata, options);
+
+        Assert.True(result.IsValid);
+        Assert.Null(result.Error);
+        Assert.False(result.WasRepaired);
+        Assert.False(result.WasReprojected);
+        Assert.Same(feature, result.Feature);
+        Assert.Null(result.Feature!.Geometry);
+    }
 }

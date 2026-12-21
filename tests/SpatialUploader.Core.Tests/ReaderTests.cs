@@ -242,6 +242,72 @@ public sealed class ReaderTests : IDisposable
     }
 
     [Fact]
+    public async Task InspectAndRead_StandaloneDbf_ReturnsNoneGeometryAndStreamsAttributes()
+    {
+        GdalSpatialReader.EnsureInitialized();
+
+        string dbfDir = Path.Combine(_tempDir, "dbf_only");
+        Directory.CreateDirectory(dbfDir);
+        string dbfPath = Path.Combine(dbfDir, "census.dbf");
+
+        using (var driver = OSGeo.OGR.Ogr.GetDriverByName("ESRI Shapefile"))
+        {
+            Assert.NotNull(driver);
+            using var ds = driver.CreateDataSource(dbfDir, null);
+            using var layer = ds.CreateLayer("census", null, OSGeo.OGR.wkbGeometryType.wkbNone, null);
+
+            using var regionField = new OSGeo.OGR.FieldDefn("region", OSGeo.OGR.FieldType.OFTString);
+            regionField.SetWidth(40);
+            layer.CreateField(regionField, 1);
+
+            using var popField = new OSGeo.OGR.FieldDefn("pop", OSGeo.OGR.FieldType.OFTInteger);
+            layer.CreateField(popField, 1);
+
+            using var defn = layer.GetLayerDefn();
+
+            using (var f1 = new OSGeo.OGR.Feature(defn))
+            {
+                f1.SetField("region", "Jakarta");
+                f1.SetField("pop", 10560000);
+                layer.CreateFeature(f1);
+            }
+
+            using (var f2 = new OSGeo.OGR.Feature(defn))
+            {
+                f2.SetField("region", "Bali");
+                f2.SetField("pop", 4362000);
+                layer.CreateFeature(f2);
+            }
+        }
+
+        Assert.True(File.Exists(dbfPath));
+        Assert.False(File.Exists(Path.Combine(dbfDir, "census.shp")));
+
+        IReadOnlyList<LayerMetadata> layers = await _reader.InspectAsync(dbfPath);
+        LayerMetadata metadata = Assert.Single(layers);
+        Assert.Equal("census", metadata.Name);
+        Assert.Equal("None", metadata.GeometryType);
+        Assert.False(metadata.HasGeometry);
+        Assert.Null(metadata.Srid);
+        Assert.Equal(2, metadata.FeatureCount);
+        Assert.Contains(metadata.Fields, f => f.Name.Equals("region", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(metadata.Fields, f => f.Name.Equals("pop", StringComparison.OrdinalIgnoreCase));
+
+        var rows = new List<SpatialFeature>();
+        await foreach (SpatialFeature row in _reader.ReadFeaturesAsync(dbfPath))
+        {
+            rows.Add(row);
+        }
+
+        Assert.Equal(2, rows.Count);
+        Assert.All(rows, r => Assert.Null(r.Geometry));
+        Assert.Equal("Jakarta", rows[0].Attributes["region"]);
+        Assert.Equal(10560000L, Convert.ToInt64(rows[0].Attributes["pop"]));
+        Assert.Equal("Bali", rows[1].Attributes["region"]);
+        Assert.Equal(4362000L, Convert.ToInt64(rows[1].Attributes["pop"]));
+    }
+
+    [Fact]
     public async Task ReadFeaturesAsync_UnsupportedExtension_ThrowsNotSupportedException()
     {
         string badPath = Path.Combine(_tempDir, "data.txt");

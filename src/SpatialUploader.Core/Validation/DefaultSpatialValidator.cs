@@ -29,6 +29,11 @@ public sealed class DefaultSpatialValidator : ISpatialValidator
         ArgumentNullException.ThrowIfNull(sourceMetadata);
         ArgumentNullException.ThrowIfNull(options);
 
+        if (!sourceMetadata.HasGeometry)
+        {
+            return ValidationResult.Success(feature);
+        }
+
         string currentStage = "Validation";
 
         try

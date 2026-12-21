@@ -78,7 +78,7 @@ public sealed class UploadPipelineOrchestrator
         IReadOnlyList<LayerMetadata> layers = await _reader.InspectAsync(options.InputPath, ct).ConfigureAwait(false);
         LayerMetadata sourceLayer = ResolveTargetLayer(layers, options.LayerName, options.InputPath);
 
-        LayerMetadata targetSchema = options.TargetSrid is > 0
+        LayerMetadata targetSchema = sourceLayer.HasGeometry && options.TargetSrid is > 0
             ? sourceLayer with { Srid = options.TargetSrid.Value }
             : sourceLayer;
 

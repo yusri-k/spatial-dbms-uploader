@@ -12,8 +12,8 @@ using OgrGeometry = OSGeo.OGR.Geometry;
 namespace SpatialUploader.Core.Readers;
 
 /// <summary>
-/// Streaming geospatial vector reader backed by GDAL/OGR and NetTopologySuite.
-/// Supports GeoPackage (<c>.gpkg</c>), Shapefile (<c>.shp</c>), GeoJSON (<c>.geojson</c>), and CSV (<c>.csv</c>).
+/// Streaming geospatial vector and tabular reader backed by GDAL/OGR and NetTopologySuite.
+/// Supports GeoPackage (<c>.gpkg</c>), Shapefile (<c>.shp</c>), standalone dBASE (<c>.dbf</c>), GeoJSON (<c>.geojson</c>), and CSV (<c>.csv</c>).
 /// </summary>
 public sealed class GdalSpatialReader : ISpatialReader
 {
@@ -30,6 +30,7 @@ public sealed class GdalSpatialReader : ISpatialReader
     {
         ".gpkg",
         ".shp",
+        ".dbf",
         ".geojson",
         ".csv"
     };
@@ -56,6 +57,7 @@ public sealed class GdalSpatialReader : ISpatialReader
         EnsureInitialized();
 
         bool isCsv = IsCsvFile(filePath);
+        bool isDbf = IsDbfFile(filePath);
 
         using var dataSource = OpenDataSource(filePath);
         int layerCount = dataSource.GetLayerCount();
@@ -71,7 +73,7 @@ public sealed class GdalSpatialReader : ISpatialReader
                 continue;
             }
 
-            layers.Add(BuildLayerMetadata(layer, isCsv, ct));
+            layers.Add(BuildLayerMetadata(layer, isCsv, isDbf, ct));
         }
 
         return Task.FromResult<IReadOnlyList<LayerMetadata>>(layers);
@@ -90,6 +92,7 @@ public sealed class GdalSpatialReader : ISpatialReader
         await Task.Yield();
 
         bool isCsv = IsCsvFile(filePath);
+        bool isDbf = IsDbfFile(filePath);
         var wkbReader = new WKBReader();
 
         using var dataSource = OpenDataSource(filePath);
@@ -100,9 +103,11 @@ public sealed class GdalSpatialReader : ISpatialReader
         var fieldInfos = ReadFieldDescriptors(layerDefn, fieldCount);
         var csvStrategy = isCsv ? DetectCsvGeometryStrategy(fieldInfos) : CsvGeometryStrategy.None;
 
-        int? layerSrid = csvStrategy.Mode == CsvGeometryMode.LonLat
-            ? 4326
-            : ExtractLayerSrid(layer);
+        int? layerSrid = isDbf
+            ? null
+            : csvStrategy.Mode == CsvGeometryMode.LonLat
+                ? 4326
+                : ExtractLayerSrid(layer);
 
         layer.ResetReading();
 
@@ -118,9 +123,11 @@ public sealed class GdalSpatialReader : ISpatialReader
 
             long fid = feature.GetFID();
             var attributes = ReadAttributes(feature, fieldInfos);
-            NtsGeometry? geometry = isCsv
-                ? ReadCsvGeometry(feature, csvStrategy, wkbReader)
-                : ReadOgrGeometry(feature, wkbReader, layerSrid);
+            NtsGeometry? geometry = isDbf
+                ? null
+                : isCsv
+                    ? ReadCsvGeometry(feature, csvStrategy, wkbReader)
+                    : ReadOgrGeometry(feature, wkbReader, layerSrid);
 
             yield return new SpatialFeature(fid, geometry, attributes);
         }
@@ -148,6 +155,9 @@ public sealed class GdalSpatialReader : ISpatialReader
 
     private static bool IsCsvFile(string filePath) =>
         string.Equals(Path.GetExtension(filePath), ".csv", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsDbfFile(string filePath) =>
+        string.Equals(Path.GetExtension(filePath), ".dbf", StringComparison.OrdinalIgnoreCase);
 
     private static DataSource OpenDataSource(string filePath)
     {
@@ -179,7 +189,7 @@ public sealed class GdalSpatialReader : ISpatialReader
         return layer;
     }
 
-    private static LayerMetadata BuildLayerMetadata(Layer layer, bool isCsv, CancellationToken ct)
+    private static LayerMetadata BuildLayerMetadata(Layer layer, bool isCsv, bool isDbf, CancellationToken ct)
     {
         using var layerDefn = layer.GetLayerDefn();
         int fieldCount = layerDefn.GetFieldCount();
@@ -188,6 +198,11 @@ public sealed class GdalSpatialReader : ISpatialReader
 
         long featureCount = layer.GetFeatureCount(1);
         string layerName = layer.GetName();
+
+        if (isDbf)
+        {
+            return new LayerMetadata(layerName, "None", null, featureCount, fields);
+        }
 
         if (isCsv)
         {

@@ -28,7 +28,28 @@ public sealed record LayerMetadata(
     string GeometryType,
     int? Srid,
     long FeatureCount,
-    IReadOnlyList<FieldSchema> Fields);
+    IReadOnlyList<FieldSchema> Fields)
+{
+    /// <summary>
+    /// Gets a value indicating whether this layer contains spatial geometries.
+    /// Returns <c>false</c> when <see cref="GeometryType"/> is null, empty, <c>None</c>, <c>Unknown</c>, or <c>wkbNone</c>.
+    /// </summary>
+    public bool HasGeometry
+    {
+        get
+        {
+            if (string.IsNullOrWhiteSpace(GeometryType))
+            {
+                return false;
+            }
+
+            string normalized = GeometryType.Trim();
+            return !normalized.Equals("None", StringComparison.OrdinalIgnoreCase) &&
+                   !normalized.Equals("Unknown", StringComparison.OrdinalIgnoreCase) &&
+                   !normalized.Equals("wkbNone", StringComparison.OrdinalIgnoreCase);
+        }
+    }
+}
 
 /// <summary>
 /// Represents a single spatial feature streamed from a data source.

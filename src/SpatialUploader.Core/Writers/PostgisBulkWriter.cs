@@ -59,16 +59,22 @@ public sealed class PostgisBulkWriter : ISpatialBulkWriter
         ArgumentNullException.ThrowIfNull(options);
 
         (string dbSchema, string dbTable) = ParseQualifiedTableName(tableName);
-        int effectiveSrid = ResolveEffectiveSrid(schema, options);
-        IReadOnlyList<ColumnMapping> columns = BuildColumnMappings(schema.Fields);
+        bool includeGeometry = schema.HasGeometry;
+        int effectiveSrid = includeGeometry ? ResolveEffectiveSrid(schema, options) : 0;
+        IReadOnlyList<ColumnMapping> columns = BuildColumnMappings(schema.Fields, includeGeometry);
+
+        if (!includeGeometry && columns.Count == 0)
+        {
+            throw new InvalidOperationException("Cannot write a non-spatial table with zero attribute columns.");
+        }
 
         await using var dataSource = CreateDataSource(connectionString);
         await using var connection = await dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
 
-        await PrepareTargetTableAsync(connection, dbSchema, dbTable, mode, columns, effectiveSrid, ct)
+        await PrepareTargetTableAsync(connection, dbSchema, dbTable, mode, columns, effectiveSrid, includeGeometry, ct)
             .ConfigureAwait(false);
 
-        string copySql = BuildCopyCommand(dbSchema, dbTable, columns);
+        string copySql = BuildCopyCommand(dbSchema, dbTable, columns, includeGeometry);
         long writtenCount = 0;
         var stopwatch = Stopwatch.StartNew();
         TimeSpan lastReportTime = TimeSpan.Zero;
@@ -94,14 +100,17 @@ public sealed class PostgisBulkWriter : ISpatialBulkWriter
                     }
                 }
 
-                if (feature.Geometry is null)
+                if (includeGeometry)
                 {
-                    await importer.WriteNullAsync(ct).ConfigureAwait(false);
-                }
-                else
-                {
-                    NtsGeometry geomToWrite = PrepareGeometryForSrid(feature.Geometry, effectiveSrid);
-                    await importer.WriteAsync(geomToWrite, NpgsqlDbType.Geometry, ct).ConfigureAwait(false);
+                    if (feature.Geometry is null)
+                    {
+                        await importer.WriteNullAsync(ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        NtsGeometry geomToWrite = PrepareGeometryForSrid(feature.Geometry, effectiveSrid);
+                        await importer.WriteAsync(geomToWrite, NpgsqlDbType.Geometry, ct).ConfigureAwait(false);
+                    }
                 }
 
                 writtenCount++;
@@ -117,14 +126,14 @@ public sealed class PostgisBulkWriter : ISpatialBulkWriter
                         SucceededCount: writtenCount,
                         FailedCount: 0,
                         FeaturesPerSecond: fps,
-                        StatusMessage: $"Imported {writtenCount:N0} features into PostGIS..."));
+                        StatusMessage: $"Imported {writtenCount:N0} rows into PostgreSQL..."));
                 }
             }
 
             await importer.CompleteAsync(ct).ConfigureAwait(false);
         }
 
-        if (!options.SkipSpatialIndex)
+        if (includeGeometry && !options.SkipSpatialIndex)
         {
             progress?.Report(new UploadProgress(
                 ProcessedCount: writtenCount,
@@ -145,6 +154,19 @@ public sealed class PostgisBulkWriter : ISpatialBulkWriter
             {
                 await analyzeCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
+        }
+        else if (!includeGeometry)
+        {
+            progress?.Report(new UploadProgress(
+                ProcessedCount: writtenCount,
+                SucceededCount: writtenCount,
+                FailedCount: 0,
+                FeaturesPerSecond: CalculateRate(writtenCount, stopwatch.Elapsed),
+                StatusMessage: "Running PostgreSQL ANALYZE..."));
+
+            string analyzeSql = BuildAnalyzeSql(dbSchema, dbTable);
+            await using var analyzeCmd = new NpgsqlCommand(analyzeSql, connection) { CommandTimeout = 0 };
+            await analyzeCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
 
         return writtenCount;
@@ -211,16 +233,21 @@ public sealed class PostgisBulkWriter : ISpatialBulkWriter
         string schema,
         string table,
         IReadOnlyList<FieldSchema> fields,
-        int srid)
+        int srid,
+        bool includeGeometry = true)
     {
-        IReadOnlyList<ColumnMapping> columns = BuildColumnMappings(fields);
-        return BuildCreateTableSql(schema, table, columns, srid);
+        IReadOnlyList<ColumnMapping> columns = BuildColumnMappings(fields, includeGeometry);
+        return BuildCreateTableSql(schema, table, columns, srid, includeGeometry);
     }
 
-    internal static string BuildCopyCommand(string schema, string table, IReadOnlyList<FieldSchema> fields)
+    internal static string BuildCopyCommand(
+        string schema,
+        string table,
+        IReadOnlyList<FieldSchema> fields,
+        bool includeGeometry = true)
     {
-        IReadOnlyList<ColumnMapping> columns = BuildColumnMappings(fields);
-        return BuildCopyCommand(schema, table, columns);
+        IReadOnlyList<ColumnMapping> columns = BuildColumnMappings(fields, includeGeometry);
+        return BuildCopyCommand(schema, table, columns, includeGeometry);
     }
 
     internal static string BuildSpatialIndexName(string table)
@@ -250,6 +277,9 @@ public sealed class PostgisBulkWriter : ISpatialBulkWriter
         return $"CREATE INDEX CONCURRENTLY IF NOT EXISTS {indexName} ON {qualifiedTable} USING GIST ({QuoteIdentifier(GeometryColumnName)});";
     }
 
+    internal static string? BuildCreateSpatialIndexSql(string schema, string table, bool includeGeometry) =>
+        includeGeometry ? BuildCreateSpatialIndexSql(schema, table) : null;
+
     internal static string BuildAnalyzeSql(string schema, string table) =>
         $"ANALYZE {FormatQualifiedTableName(schema, table)};";
 
@@ -260,13 +290,14 @@ public sealed class PostgisBulkWriter : ISpatialBulkWriter
         TableWriteMode mode,
         IReadOnlyList<ColumnMapping> columns,
         int effectiveSrid,
+        bool includeGeometry,
         CancellationToken ct)
     {
         switch (mode)
         {
             case TableWriteMode.Create:
             {
-                string createSql = BuildCreateTableSql(dbSchema, dbTable, columns, effectiveSrid);
+                string createSql = BuildCreateTableSql(dbSchema, dbTable, columns, effectiveSrid, includeGeometry);
                 await using var cmd = new NpgsqlCommand(createSql, connection);
                 await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
                 break;
@@ -279,7 +310,7 @@ public sealed class PostgisBulkWriter : ISpatialBulkWriter
                     await dropCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
                 }
 
-                string createSql = BuildCreateTableSql(dbSchema, dbTable, columns, effectiveSrid);
+                string createSql = BuildCreateTableSql(dbSchema, dbTable, columns, effectiveSrid, includeGeometry);
                 await using (var createCmd = new NpgsqlCommand(createSql, connection))
                 {
                     await createCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
@@ -319,54 +350,69 @@ public sealed class PostgisBulkWriter : ISpatialBulkWriter
         string schema,
         string table,
         IReadOnlyList<ColumnMapping> columns,
-        int srid)
+        int srid,
+        bool includeGeometry)
     {
+        if (!includeGeometry && columns.Count == 0)
+        {
+            throw new InvalidOperationException("Cannot build CREATE TABLE DDL for a non-spatial table with zero columns.");
+        }
+
         int safeSrid = srid >= 0 ? srid : 0;
+        var columnDefinitions = new List<string>(columns.Count + (includeGeometry ? 1 : 0));
+
+        foreach (ColumnMapping column in columns)
+        {
+            string nullability = column.IsNullable ? string.Empty : " NOT NULL";
+            columnDefinitions.Add($"    {QuoteIdentifier(column.TargetColumnName)} {column.PostgresType}{nullability}");
+        }
+
+        if (includeGeometry)
+        {
+            columnDefinitions.Add(
+                $"    {QuoteIdentifier(GeometryColumnName)} geometry(Geometry, {safeSrid.ToString(CultureInfo.InvariantCulture)})");
+        }
+
         var sb = new StringBuilder();
         sb.Append("CREATE TABLE ");
         sb.Append(FormatQualifiedTableName(schema, table));
         sb.AppendLine(" (");
-
-        foreach (ColumnMapping column in columns)
-        {
-            sb.Append("    ");
-            sb.Append(QuoteIdentifier(column.TargetColumnName));
-            sb.Append(' ');
-            sb.Append(column.PostgresType);
-            if (!column.IsNullable)
-            {
-                sb.Append(" NOT NULL");
-            }
-
-            sb.AppendLine(",");
-        }
-
-        sb.Append("    ");
-        sb.Append(QuoteIdentifier(GeometryColumnName));
-        sb.Append(" geometry(Geometry, ");
-        sb.Append(safeSrid.ToString(CultureInfo.InvariantCulture));
-        sb.AppendLine(")");
+        sb.AppendLine(string.Join($",{Environment.NewLine}", columnDefinitions));
         sb.Append(");");
 
         return sb.ToString();
     }
 
-    private static string BuildCopyCommand(string schema, string table, IReadOnlyList<ColumnMapping> columns)
+    private static string BuildCopyCommand(
+        string schema,
+        string table,
+        IReadOnlyList<ColumnMapping> columns,
+        bool includeGeometry)
     {
-        var columnList = new List<string>(columns.Count + 1);
+        var columnList = new List<string>(columns.Count + (includeGeometry ? 1 : 0));
         foreach (ColumnMapping column in columns)
         {
             columnList.Add(QuoteIdentifier(column.TargetColumnName));
         }
 
-        columnList.Add(QuoteIdentifier(GeometryColumnName));
+        if (includeGeometry)
+        {
+            columnList.Add(QuoteIdentifier(GeometryColumnName));
+        }
+
         return $"COPY {FormatQualifiedTableName(schema, table)} ({string.Join(", ", columnList)}) FROM STDIN (FORMAT BINARY)";
     }
 
-    private static IReadOnlyList<ColumnMapping> BuildColumnMappings(IReadOnlyList<FieldSchema> fields)
+    private static IReadOnlyList<ColumnMapping> BuildColumnMappings(
+        IReadOnlyList<FieldSchema> fields,
+        bool includeGeometry = true)
     {
         var mappings = new List<ColumnMapping>(fields.Count);
-        var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { GeometryColumnName };
+        var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (includeGeometry)
+        {
+            usedNames.Add(GeometryColumnName);
+        }
 
         foreach (FieldSchema field in fields)
         {

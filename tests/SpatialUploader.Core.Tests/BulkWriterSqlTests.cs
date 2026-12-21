@@ -209,6 +209,131 @@ public sealed class BulkWriterSqlTests
         Assert.Equal(2, reader.RowsRead);
     }
 
+    [Fact]
+    public void Postgis_NonSpatialTable_OmitsGeometryColumnAndSpatialIndex()
+    {
+        var metadata = new LayerMetadata(
+            Name: "lookup_codes",
+            GeometryType: "None",
+            Srid: null,
+            FeatureCount: 5,
+            Fields:
+            [
+                new FieldSchema("code", "string", IsNullable: false),
+                new FieldSchema("label", "string"),
+                new FieldSchema("rank", "int")
+            ]);
+
+        Assert.False(metadata.HasGeometry);
+
+        string createSql = PostgisBulkWriter.BuildCreateTableSql(
+            "public",
+            "lookup_codes",
+            metadata.Fields,
+            srid: 0,
+            includeGeometry: metadata.HasGeometry);
+
+        Assert.Contains("CREATE TABLE \"public\".\"lookup_codes\"", createSql);
+        Assert.Contains("\"code\" text NOT NULL,", createSql);
+        Assert.Contains("\"label\" text,", createSql);
+        Assert.Contains("\"rank\" integer", createSql);
+        Assert.DoesNotContain("geometry(", createSql, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("\"geom\"", createSql, StringComparison.OrdinalIgnoreCase);
+
+        string copySql = PostgisBulkWriter.BuildCopyCommand(
+            "public",
+            "lookup_codes",
+            metadata.Fields,
+            includeGeometry: metadata.HasGeometry);
+
+        Assert.Equal(
+            "COPY \"public\".\"lookup_codes\" (\"code\", \"label\", \"rank\") FROM STDIN (FORMAT BINARY)",
+            copySql);
+
+        Assert.Null(PostgisBulkWriter.BuildCreateSpatialIndexSql("public", "lookup_codes", includeGeometry: false));
+        Assert.Equal("ANALYZE \"public\".\"lookup_codes\";", PostgisBulkWriter.BuildAnalyzeSql("public", "lookup_codes"));
+    }
+
+    [Fact]
+    public void SqlServer_NonSpatialTable_OmitsGeometryTempWkbAndSpatialIndex()
+    {
+        var metadata = new LayerMetadata(
+            Name: "lookup_codes",
+            GeometryType: "wkbNone",
+            Srid: null,
+            FeatureCount: 5,
+            Fields:
+            [
+                new FieldSchema("code", "string", MaxLength: 32, IsNullable: false),
+                new FieldSchema("amount", "double")
+            ]);
+
+        Assert.False(metadata.HasGeometry);
+
+        string createSql = SqlServerBulkWriter.BuildCreateTableSql(
+            "dbo",
+            "lookup_codes",
+            metadata.Fields,
+            includeGeometry: metadata.HasGeometry);
+
+        Assert.Contains("CREATE TABLE [dbo].[lookup_codes]", createSql);
+        Assert.Contains("[code] NVARCHAR(32) NOT NULL,", createSql);
+        Assert.Contains("[amount] FLOAT NULL", createSql);
+        Assert.DoesNotContain("[geom]", createSql, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("[wkb_temp]", createSql, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("GEOMETRY", createSql, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("[__spatial_id]", createSql, StringComparison.OrdinalIgnoreCase);
+
+        Assert.Null(SqlServerBulkWriter.BuildCreateSpatialIndexSql(
+            "dbo",
+            "lookup_codes",
+            0,
+            0,
+            10,
+            10,
+            includeGeometry: false));
+    }
+
+    [Fact]
+    public void StreamingSpatialDataReader_WithoutWkbColumn_StreamsAttributesOnly()
+    {
+        var features = ToAsyncEnumerable(
+        [
+            new SpatialFeature(1, null, new Dictionary<string, object?> { ["code"] = "ID-01", ["rank"] = 10 }),
+            new SpatialFeature(2, null, new Dictionary<string, object?> { ["code"] = "ID-02", ["rank"] = null })
+        ]);
+
+        var columns = new SqlServerBulkWriter.SqlColumnMapping[]
+        {
+            new("code", "code", "NVARCHAR(32)", typeof(string), false),
+            new("rank", "rank", "INT", typeof(int), true)
+        };
+
+        using var reader = new StreamingSpatialDataReader(
+            features,
+            columns,
+            wkbColumnName: null,
+            bufferCapacity: 256,
+            progress: null,
+            CancellationToken.None);
+
+        Assert.Equal(2, reader.FieldCount);
+        Assert.Equal("code", reader.GetName(0));
+        Assert.Equal("rank", reader.GetName(1));
+        Assert.Throws<IndexOutOfRangeException>(() => reader.GetOrdinal("wkb_temp"));
+
+        Assert.True(reader.Read());
+        Assert.Equal("ID-01", reader.GetString(0));
+        Assert.Equal(10, reader.GetInt32(1));
+
+        Assert.True(reader.Read());
+        Assert.Equal("ID-02", reader.GetString(0));
+        Assert.True(reader.IsDBNull(1));
+
+        Assert.False(reader.Read());
+        Assert.Equal(2, reader.RowsRead);
+    }
+
     private static async IAsyncEnumerable<SpatialFeature> ToAsyncEnumerable(IEnumerable<SpatialFeature> items)
     {
         await Task.Yield();

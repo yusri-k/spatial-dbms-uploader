@@ -19,11 +19,12 @@ internal sealed class StreamingSpatialDataReader : IDataReader
     private static readonly TimeSpan ProgressTimeInterval = TimeSpan.FromMilliseconds(250);
 
     private readonly IReadOnlyList<SqlServerBulkWriter.SqlColumnMapping> _columns;
-    private readonly string _wkbColumnName;
+    private readonly string? _wkbColumnName;
+    private readonly bool _hasWkbColumn;
     private readonly Channel<SpatialFeature> _channel;
     private readonly CancellationTokenSource _producerCts;
     private readonly Task _producerTask;
-    private readonly WKBWriter _wkbWriter;
+    private readonly WKBWriter? _wkbWriter;
     private readonly IProgress<UploadProgress>? _progress;
     private readonly Stopwatch _stopwatch = Stopwatch.StartNew();
 
@@ -36,7 +37,7 @@ internal sealed class StreamingSpatialDataReader : IDataReader
     public StreamingSpatialDataReader(
         IAsyncEnumerable<SpatialFeature> features,
         IReadOnlyList<SqlServerBulkWriter.SqlColumnMapping> columns,
-        string wkbColumnName,
+        string? wkbColumnName,
         int bufferCapacity,
         IProgress<UploadProgress>? progress,
         CancellationToken ct)
@@ -46,8 +47,9 @@ internal sealed class StreamingSpatialDataReader : IDataReader
 
         _columns = columns;
         _wkbColumnName = wkbColumnName;
+        _hasWkbColumn = !string.IsNullOrEmpty(wkbColumnName);
         _progress = progress;
-        _wkbWriter = new WKBWriter(ByteOrder.LittleEndian, handleSRID: false);
+        _wkbWriter = _hasWkbColumn ? new WKBWriter(ByteOrder.LittleEndian, handleSRID: false) : null;
 
         int boundedCapacity = Math.Clamp(bufferCapacity > 0 ? bufferCapacity : 5000, 256, 10_000);
         _channel = Channel.CreateBounded<SpatialFeature>(new BoundedChannelOptions(boundedCapacity)
@@ -63,7 +65,7 @@ internal sealed class StreamingSpatialDataReader : IDataReader
 
     public long RowsRead => Interlocked.Read(ref _rowsRead);
 
-    public int FieldCount => _columns.Count + 1;
+    public int FieldCount => _columns.Count + (_hasWkbColumn ? 1 : 0);
 
     public int Depth => 0;
 
@@ -97,7 +99,9 @@ internal sealed class StreamingSpatialDataReader : IDataReader
         }
 
         _current = feature;
-        _currentWkb = feature.Geometry is null ? null : _wkbWriter.Write(feature.Geometry);
+        _currentWkb = _hasWkbColumn && feature.Geometry is not null
+            ? _wkbWriter!.Write(feature.Geometry)
+            : null;
 
         long count = Interlocked.Increment(ref _rowsRead);
         if (_progress is not null &&
@@ -110,7 +114,7 @@ internal sealed class StreamingSpatialDataReader : IDataReader
                 SucceededCount: count,
                 FailedCount: 0,
                 FeaturesPerSecond: fps,
-                StatusMessage: $"Bulk-copying {count:N0} features into SQL Server..."));
+                StatusMessage: $"Bulk-copying {count:N0} rows into SQL Server..."));
         }
 
         return true;
@@ -119,12 +123,12 @@ internal sealed class StreamingSpatialDataReader : IDataReader
     public string GetName(int i)
     {
         ValidateOrdinal(i);
-        return i == _columns.Count ? _wkbColumnName : _columns[i].TargetColumnName;
+        return _hasWkbColumn && i == _columns.Count ? _wkbColumnName! : _columns[i].TargetColumnName;
     }
 
     public int GetOrdinal(string name)
     {
-        if (string.Equals(name, _wkbColumnName, StringComparison.OrdinalIgnoreCase))
+        if (_hasWkbColumn && string.Equals(name, _wkbColumnName, StringComparison.OrdinalIgnoreCase))
         {
             return _columns.Count;
         }
@@ -143,7 +147,7 @@ internal sealed class StreamingSpatialDataReader : IDataReader
     public Type GetFieldType(int i)
     {
         ValidateOrdinal(i);
-        return i == _columns.Count ? typeof(byte[]) : _columns[i].ClrType;
+        return _hasWkbColumn && i == _columns.Count ? typeof(byte[]) : _columns[i].ClrType;
     }
 
     public string GetDataTypeName(int i) => GetFieldType(i).Name;
@@ -156,7 +160,7 @@ internal sealed class StreamingSpatialDataReader : IDataReader
             throw new InvalidOperationException("No current row is available. Call Read() first.");
         }
 
-        if (i == _columns.Count)
+        if (_hasWkbColumn && i == _columns.Count)
         {
             return _currentWkb is null ? DBNull.Value : _currentWkb;
         }

@@ -57,8 +57,14 @@ public sealed class SqlServerBulkWriter : ISpatialBulkWriter
 
         (string dbSchema, string dbTable) = ParseQualifiedTableName(tableName);
         string qualifiedTable = FormatQualifiedTableName(dbSchema, dbTable);
-        int effectiveSrid = ResolveEffectiveSrid(schema, options);
-        IReadOnlyList<SqlColumnMapping> columns = BuildColumnMappings(schema.Fields);
+        bool includeGeometry = schema.HasGeometry;
+        int effectiveSrid = includeGeometry ? ResolveEffectiveSrid(schema, options) : 0;
+        IReadOnlyList<SqlColumnMapping> columns = BuildColumnMappings(schema.Fields, includeGeometry);
+
+        if (!includeGeometry && columns.Count == 0)
+        {
+            throw new InvalidOperationException("Cannot write a non-spatial table with zero attribute columns.");
+        }
 
         await using var connection = new SqlConnection(connectionString);
         await connection.OpenAsync(ct).ConfigureAwait(false);
@@ -69,6 +75,7 @@ public sealed class SqlServerBulkWriter : ISpatialBulkWriter
             dbTable,
             mode,
             columns,
+            includeGeometry,
             ct).ConfigureAwait(false);
 
         var stopwatch = Stopwatch.StartNew();
@@ -77,7 +84,7 @@ public sealed class SqlServerBulkWriter : ISpatialBulkWriter
         using (var dataReader = new StreamingSpatialDataReader(
             features,
             columns,
-            TempWkbColumnName,
+            includeGeometry ? TempWkbColumnName : null,
             options.BatchSize,
             progress,
             ct))
@@ -95,37 +102,43 @@ public sealed class SqlServerBulkWriter : ISpatialBulkWriter
                 bulkCopy.ColumnMappings.Add(column.TargetColumnName, column.TargetColumnName);
             }
 
-            bulkCopy.ColumnMappings.Add(TempWkbColumnName, TempWkbColumnName);
+            if (includeGeometry)
+            {
+                bulkCopy.ColumnMappings.Add(TempWkbColumnName, TempWkbColumnName);
+            }
 
             await bulkCopy.WriteToServerAsync(dataReader, ct).ConfigureAwait(false);
             writtenCount = dataReader.RowsRead;
         }
 
-        progress?.Report(new UploadProgress(
-            ProcessedCount: writtenCount,
-            SucceededCount: writtenCount,
-            FailedCount: 0,
-            FeaturesPerSecond: CalculateRate(writtenCount, stopwatch.Elapsed),
-            StatusMessage: "Converting WKB payloads to SQL Server geometry on server..."));
-
-        string convertSql = BuildWkbConversionSql(dbSchema, dbTable);
-        await using (var convertCmd = new SqlCommand(convertSql, connection) { CommandTimeout = 0 })
+        if (includeGeometry)
         {
-            convertCmd.Parameters.Add("@srid", SqlDbType.Int).Value = effectiveSrid;
-            await convertCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-        }
+            progress?.Report(new UploadProgress(
+                ProcessedCount: writtenCount,
+                SucceededCount: writtenCount,
+                FailedCount: 0,
+                FeaturesPerSecond: CalculateRate(writtenCount, stopwatch.Elapsed),
+                StatusMessage: "Converting WKB payloads to SQL Server geometry on server..."));
 
-        if (dropTempColumnAfterLoad)
-        {
-            string dropColSql = BuildDropTempWkbColumnSql(dbSchema, dbTable);
-            await using var dropColCmd = new SqlCommand(dropColSql, connection) { CommandTimeout = 0 };
-            await dropColCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-        }
+            string convertSql = BuildWkbConversionSql(dbSchema, dbTable);
+            await using (var convertCmd = new SqlCommand(convertSql, connection) { CommandTimeout = 0 })
+            {
+                convertCmd.Parameters.Add("@srid", SqlDbType.Int).Value = effectiveSrid;
+                await convertCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
 
-        if (!options.SkipSpatialIndex)
-        {
-            await CreateSpatialIndexIfNonEmptyAsync(connection, dbSchema, dbTable, writtenCount, stopwatch, progress, ct)
-                .ConfigureAwait(false);
+            if (dropTempColumnAfterLoad)
+            {
+                string dropColSql = BuildDropTempWkbColumnSql(dbSchema, dbTable);
+                await using var dropColCmd = new SqlCommand(dropColSql, connection) { CommandTimeout = 0 };
+                await dropColCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            if (!options.SkipSpatialIndex)
+            {
+                await CreateSpatialIndexIfNonEmptyAsync(connection, dbSchema, dbTable, writtenCount, stopwatch, progress, ct)
+                    .ConfigureAwait(false);
+            }
         }
 
         return writtenCount;
@@ -181,10 +194,14 @@ public sealed class SqlServerBulkWriter : ISpatialBulkWriter
     internal static string BuildDropTableSql(string schema, string table) =>
         $"DROP TABLE IF EXISTS {FormatQualifiedTableName(schema, table)};";
 
-    internal static string BuildCreateTableSql(string schema, string table, IReadOnlyList<FieldSchema> fields)
+    internal static string BuildCreateTableSql(
+        string schema,
+        string table,
+        IReadOnlyList<FieldSchema> fields,
+        bool includeGeometry = true)
     {
-        IReadOnlyList<SqlColumnMapping> columns = BuildColumnMappings(fields);
-        return BuildCreateTableSql(schema, table, columns);
+        IReadOnlyList<SqlColumnMapping> columns = BuildColumnMappings(fields, includeGeometry);
+        return BuildCreateTableSql(schema, table, columns, includeGeometry);
     }
 
     internal static string BuildAddTempWkbColumnSql(string schema, string table) =>
@@ -266,22 +283,33 @@ public sealed class SqlServerBulkWriter : ISpatialBulkWriter
         return $"CREATE SPATIAL INDEX {indexName} ON {qualifiedTable} ({QuoteIdentifier(GeometryColumnName)}) WITH (BOUNDING_BOX = {bbox});";
     }
 
+    internal static string? BuildCreateSpatialIndexSql(
+        string schema,
+        string table,
+        double xmin,
+        double ymin,
+        double xmax,
+        double ymax,
+        bool includeGeometry) =>
+        includeGeometry ? BuildCreateSpatialIndexSql(schema, table, xmin, ymin, xmax, ymax) : null;
+
     private static async Task<bool> PrepareTargetTableAsync(
         SqlConnection connection,
         string dbSchema,
         string dbTable,
         TableWriteMode mode,
         IReadOnlyList<SqlColumnMapping> columns,
+        bool includeGeometry,
         CancellationToken ct)
     {
         switch (mode)
         {
             case TableWriteMode.Create:
             {
-                string createSql = BuildCreateTableSql(dbSchema, dbTable, columns);
+                string createSql = BuildCreateTableSql(dbSchema, dbTable, columns, includeGeometry);
                 await using var cmd = new SqlCommand(createSql, connection);
                 await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-                return true;
+                return includeGeometry;
             }
             case TableWriteMode.Replace:
             {
@@ -291,13 +319,13 @@ public sealed class SqlServerBulkWriter : ISpatialBulkWriter
                     await dropCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
                 }
 
-                string createSql = BuildCreateTableSql(dbSchema, dbTable, columns);
+                string createSql = BuildCreateTableSql(dbSchema, dbTable, columns, includeGeometry);
                 await using (var createCmd = new SqlCommand(createSql, connection))
                 {
                     await createCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
                 }
 
-                return true;
+                return includeGeometry;
             }
             case TableWriteMode.Append:
             {
@@ -312,6 +340,11 @@ public sealed class SqlServerBulkWriter : ISpatialBulkWriter
                         throw new InvalidOperationException(
                             $"Target table {qualifiedTable} does not exist for Append mode.");
                     }
+                }
+
+                if (!includeGeometry)
+                {
+                    return false;
                 }
 
                 const string hasTempColSql = "SELECT CASE WHEN COL_LENGTH(@qualifiedTable, @tempCol) IS NOT NULL THEN 1 ELSE 0 END;";
@@ -414,46 +447,55 @@ public sealed class SqlServerBulkWriter : ISpatialBulkWriter
     private static string BuildCreateTableSql(
         string schema,
         string table,
-        IReadOnlyList<SqlColumnMapping> columns)
+        IReadOnlyList<SqlColumnMapping> columns,
+        bool includeGeometry)
     {
+        if (!includeGeometry && columns.Count == 0)
+        {
+            throw new InvalidOperationException("Cannot build CREATE TABLE DDL for a non-spatial table with zero columns.");
+        }
+
+        var columnDefinitions = new List<string>(columns.Count + (includeGeometry ? 3 : 0));
+
+        if (includeGeometry)
+        {
+            columnDefinitions.Add($"    {QuoteIdentifier(PrimaryKeyColumnName)} BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY CLUSTERED");
+        }
+
+        foreach (SqlColumnMapping column in columns)
+        {
+            string nullability = column.IsNullable ? " NULL" : " NOT NULL";
+            columnDefinitions.Add($"    {QuoteIdentifier(column.TargetColumnName)} {column.SqlServerType}{nullability}");
+        }
+
+        if (includeGeometry)
+        {
+            columnDefinitions.Add($"    {QuoteIdentifier(GeometryColumnName)} GEOMETRY NULL");
+            columnDefinitions.Add($"    {QuoteIdentifier(TempWkbColumnName)} VARBINARY(MAX) NULL");
+        }
+
         var sb = new StringBuilder();
         sb.Append("CREATE TABLE ");
         sb.Append(FormatQualifiedTableName(schema, table));
         sb.AppendLine(" (");
-        sb.Append("    ");
-        sb.Append(QuoteIdentifier(PrimaryKeyColumnName));
-        sb.AppendLine(" BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY CLUSTERED,");
-
-        foreach (SqlColumnMapping column in columns)
-        {
-            sb.Append("    ");
-            sb.Append(QuoteIdentifier(column.TargetColumnName));
-            sb.Append(' ');
-            sb.Append(column.SqlServerType);
-            sb.Append(column.IsNullable ? " NULL" : " NOT NULL");
-            sb.AppendLine(",");
-        }
-
-        sb.Append("    ");
-        sb.Append(QuoteIdentifier(GeometryColumnName));
-        sb.AppendLine(" GEOMETRY NULL,");
-        sb.Append("    ");
-        sb.Append(QuoteIdentifier(TempWkbColumnName));
-        sb.AppendLine(" VARBINARY(MAX) NULL");
+        sb.AppendLine(string.Join($",{Environment.NewLine}", columnDefinitions));
         sb.Append(");");
 
         return sb.ToString();
     }
 
-    private static IReadOnlyList<SqlColumnMapping> BuildColumnMappings(IReadOnlyList<FieldSchema> fields)
+    private static IReadOnlyList<SqlColumnMapping> BuildColumnMappings(
+        IReadOnlyList<FieldSchema> fields,
+        bool includeGeometry = true)
     {
         var mappings = new List<SqlColumnMapping>(fields.Count);
-        var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (includeGeometry)
         {
-            PrimaryKeyColumnName,
-            GeometryColumnName,
-            TempWkbColumnName
-        };
+            usedNames.Add(PrimaryKeyColumnName);
+            usedNames.Add(GeometryColumnName);
+            usedNames.Add(TempWkbColumnName);
+        }
 
         foreach (FieldSchema field in fields)
         {
