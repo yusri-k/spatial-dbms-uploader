@@ -27,16 +27,17 @@ public partial class MainWindow : Window
 
         IReadOnlyList<IStorageFile> files = await storageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
         {
-            Title = "Select Spatial Dataset",
+            Title = "Select Spatial or Tabular Dataset",
             AllowMultiple = false,
             FileTypeFilter =
             [
-                new FilePickerFileType("Spatial Vector Datasets")
+                new FilePickerFileType("Spatial & Tabular Datasets")
                 {
-                    Patterns = ["*.gpkg", "*.shp", "*.geojson", "*.csv"]
+                    Patterns = ["*.gpkg", "*.shp", "*.dbf", "*.geojson", "*.csv"]
                 },
                 new FilePickerFileType("GeoPackage (*.gpkg)") { Patterns = ["*.gpkg"] },
                 new FilePickerFileType("Shapefile (*.shp)") { Patterns = ["*.shp"] },
+                new FilePickerFileType("dBASE Table (*.dbf)") { Patterns = ["*.dbf"] },
                 new FilePickerFileType("GeoJSON (*.geojson)") { Patterns = ["*.geojson"] },
                 new FilePickerFileType("CSV (*.csv)") { Patterns = ["*.csv"] }
             ]

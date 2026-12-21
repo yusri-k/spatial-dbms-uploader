@@ -19,7 +19,7 @@ internal static class UploadCommand
     {
         var inputOption = new Option<string>("--input", "-i")
         {
-            Description = "Path to the input spatial dataset (.gpkg, .shp, .geojson, or .csv).",
+            Description = "Path to the input spatial or tabular dataset (.gpkg, .shp, .dbf, .geojson, or .csv).",
             Required = true
         };
 
@@ -80,7 +80,7 @@ internal static class UploadCommand
             DefaultValueFactory = _ => 5000
         };
 
-        var command = new Command("upload", "Stream, validate, and bulk-upload a spatial dataset to PostGIS or SQL Server.")
+        var command = new Command("upload", "Stream, validate, and bulk-upload a spatial or tabular dataset to PostGIS or SQL Server.")
         {
             inputOption,
             layerOption,
@@ -185,6 +185,7 @@ internal static class UploadCommand
             return Program.ExitError;
         }
 
+        var reader = new GdalSpatialReader();
         var options = new UploadOptions
         {
             InputPath = inputPath,
@@ -197,12 +198,23 @@ internal static class UploadCommand
         };
 
         var orchestrator = new UploadPipelineOrchestrator(
-            reader: new GdalSpatialReader(),
+            reader: reader,
             validator: new DefaultSpatialValidator(),
             writerFactory: ResolveWriter);
 
         try
         {
+            IReadOnlyList<LayerMetadata> layers = await reader.InspectAsync(inputPath, ct).ConfigureAwait(false);
+            LayerMetadata? targetLayer = string.IsNullOrWhiteSpace(options.LayerName)
+                ? layers.FirstOrDefault()
+                : layers.FirstOrDefault(l => string.Equals(l.Name, options.LayerName, StringComparison.OrdinalIgnoreCase));
+
+            bool isNonSpatial = targetLayer is not null && !targetLayer.HasGeometry;
+            if (isNonSpatial)
+            {
+                AnsiConsole.MarkupLine("[yellow]Non-spatial table detected: uploading attributes only (spatial index skipped).[/]");
+            }
+
             UploadSummary summary = await AnsiConsole.Progress()
                 .AutoClear(false)
                 .HideCompleted(false)
@@ -212,7 +224,9 @@ internal static class UploadCommand
                     new ElapsedTimeColumn())
                 .StartAsync(async ctx =>
                 {
-                    ProgressTask task = ctx.AddTask("[cyan]Initializing spatial upload...[/]", autoStart: true);
+                    ProgressTask task = ctx.AddTask(
+                        isNonSpatial ? "[cyan]Initializing table upload...[/]" : "[cyan]Initializing spatial upload...[/]",
+                        autoStart: true);
                     task.IsIndeterminate = true;
 
                     IProgress<UploadProgress> progressReporter = new InlineProgress(update =>
@@ -242,7 +256,7 @@ internal static class UploadCommand
                 }).ConfigureAwait(false);
 
             AnsiConsole.WriteLine();
-            RenderSummaryTable(provider, tableName, writeMode, summary);
+            RenderSummaryTable(provider, tableName, writeMode, summary, isNonSpatial);
             return Program.ExitSuccess;
         }
         catch (OperationCanceledException)
@@ -304,7 +318,8 @@ internal static class UploadCommand
         DatabaseProvider provider,
         string tableName,
         TableWriteMode mode,
-        UploadSummary summary)
+        UploadSummary summary,
+        bool isNonSpatial)
     {
         var table = new Table()
             .Border(TableBorder.Rounded)
@@ -313,10 +328,14 @@ internal static class UploadCommand
         table.AddColumn("[bold]Metric[/]");
         table.AddColumn("[bold]Value[/]");
 
+        string tableDisplay = isNonSpatial
+            ? $"{Markup.Escape(tableName)} [yellow](table only)[/]"
+            : Markup.Escape(tableName);
+
         table.AddRow("Provider", $"[cyan]{provider}[/]");
-        table.AddRow("Target Table", Markup.Escape(tableName));
+        table.AddRow("Target Table", tableDisplay);
         table.AddRow("Mode", mode.ToString());
-        table.AddRow("Total Features", summary.TotalFeatures.ToString("N0", CultureInfo.InvariantCulture));
+        table.AddRow(isNonSpatial ? "Total Rows" : "Total Features", summary.TotalFeatures.ToString("N0", CultureInfo.InvariantCulture));
         table.AddRow("Succeeded", $"[green]{summary.SucceededCount.ToString("N0", CultureInfo.InvariantCulture)}[/]");
         table.AddRow(
             "Failed",
@@ -325,8 +344,8 @@ internal static class UploadCommand
                 : "0");
         table.AddRow("Duration", summary.Duration.ToString(@"hh\:mm\:ss\.fff", CultureInfo.InvariantCulture));
         table.AddRow(
-            "Average Features/Sec",
-            $"[yellow]{summary.AverageFeaturesPerSecond.ToString("N1", CultureInfo.InvariantCulture)} feat/s[/]");
+            isNonSpatial ? "Average Rows/Sec" : "Average Features/Sec",
+            $"[yellow]{summary.AverageFeaturesPerSecond.ToString("N1", CultureInfo.InvariantCulture)} {(isNonSpatial ? "rows/s" : "feat/s")}[/]");
 
         if (!string.IsNullOrWhiteSpace(summary.ErrorLogPath))
         {

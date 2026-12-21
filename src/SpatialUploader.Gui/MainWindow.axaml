@@ -19,7 +19,7 @@
                 <TextBlock Text="Spatial DBMS Uploader"
                            FontSize="22"
                            FontWeight="Bold" />
-                <TextBlock Text="High-throughput streaming upload from GeoPackage, Shapefile, GeoJSON, and CSV into PostGIS &amp; SQL Server"
+                <TextBlock Text="High-throughput streaming upload from GeoPackage, Shapefile, dBASE (.dbf), GeoJSON, and CSV into PostGIS &amp; SQL Server"
                            FontSize="12"
                            Opacity="0.7" />
             </StackPanel>
@@ -94,11 +94,11 @@
                     <TextBlock Text="2. Data Source &amp; Processing Options" Classes="section-title" />
 
                     <StackPanel>
-                        <TextBlock Text="Spatial Input File (.gpkg, .shp, .geojson, .csv)" Classes="field-label" />
+                        <TextBlock Text="Input File (.gpkg, .shp, .dbf, .geojson, .csv)" Classes="field-label" />
                         <Grid ColumnDefinitions="*,8,Auto">
                             <TextBox Grid.Column="0"
                                      Text="{Binding InputFilePath}"
-                                     Watermark="Choose a vector spatial dataset..."
+                                     Watermark="Choose a spatial or tabular dataset..."
                                      IsReadOnly="True" />
                             <Button Grid.Column="2"
                                     Content="Browse..."
@@ -126,7 +126,7 @@
                             <TextBlock Text="Target SRID (optional EPSG)" Classes="field-label" />
                             <TextBox Text="{Binding TargetSridText}"
                                      Watermark="e.g. 4326 or 3857"
-                                     IsEnabled="{Binding !IsBusy}" />
+                                     IsEnabled="{Binding AreGeometryOptionsEnabled}" />
                         </StackPanel>
                     </Grid>
 
@@ -156,13 +156,21 @@
                         </Grid>
                     </StackPanel>
 
-                    <StackPanel Orientation="Horizontal" Spacing="24">
-                        <CheckBox Content="Auto-repair invalid geometries (GeometryFixer)"
-                                  IsChecked="{Binding FixInvalidGeometries}"
-                                  IsEnabled="{Binding !IsBusy}" />
-                        <CheckBox Content="Skip spatial index creation"
-                                  IsChecked="{Binding SkipSpatialIndex}"
-                                  IsEnabled="{Binding !IsBusy}" />
+                    <StackPanel Spacing="6">
+                        <StackPanel Orientation="Horizontal" Spacing="24">
+                            <CheckBox Content="Auto-repair invalid geometries (GeometryFixer)"
+                                      IsChecked="{Binding FixInvalidGeometries}"
+                                      IsEnabled="{Binding AreGeometryOptionsEnabled}" />
+                            <CheckBox Content="Skip spatial index creation"
+                                      IsChecked="{Binding SkipSpatialIndex}"
+                                      IsEnabled="{Binding AreGeometryOptionsEnabled}" />
+                        </StackPanel>
+
+                        <TextBlock Text="Non-spatial table detected — geometry options are disabled."
+                                   IsVisible="{Binding IsNonSpatialLayerSelected}"
+                                   FontSize="12"
+                                   FontStyle="Italic"
+                                   Opacity="0.8" />
                     </StackPanel>
                 </StackPanel>
             </Border>
@@ -181,6 +189,11 @@
                                 FontSize="12"
                                 Padding="10,4" />
                     </Grid>
+
+                    <TextBlock Text="{Binding ExecutionSummaryText}"
+                               FontSize="12"
+                               Opacity="0.85"
+                               TextWrapping="Wrap" />
 
                     <StackPanel Orientation="Horizontal" Spacing="10">
                         <Button Content="Start Upload"

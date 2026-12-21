@@ -15,7 +15,7 @@ internal static class InspectCommand
     {
         var inputOption = new Option<string>("--input", "-i")
         {
-            Description = "Path to a spatial vector dataset (.gpkg, .shp, .geojson, or .csv).",
+            Description = "Path to a spatial or tabular dataset (.gpkg, .shp, .dbf, .geojson, or .csv).",
             Required = true
         };
 
@@ -53,7 +53,7 @@ internal static class InspectCommand
 
             if (layers.Count == 0)
             {
-                AnsiConsole.MarkupLine("[yellow]No spatial layers were found in the specified file.[/]");
+                AnsiConsole.MarkupLine("[yellow]No layers were found in the specified file.[/]");
                 return Program.ExitSuccess;
             }
 
@@ -89,13 +89,19 @@ internal static class InspectCommand
         overviewTable.AddColumn("[bold]SRID[/]");
         overviewTable.AddColumn(new TableColumn("[bold]Feature Count[/]").RightAligned());
 
-        string sridDisplay = layer.Srid.HasValue
-            ? $"EPSG:{layer.Srid.Value.ToString(CultureInfo.InvariantCulture)}"
-            : "[dim]Unknown[/]";
+        string geometryDisplay = layer.HasGeometry
+            ? $"[green]{Markup.Escape(layer.GeometryType)}[/]"
+            : "[yellow]None (non-spatial)[/]";
+
+        string sridDisplay = !layer.HasGeometry
+            ? "[dim]N/A[/]"
+            : layer.Srid.HasValue
+                ? $"EPSG:{layer.Srid.Value.ToString(CultureInfo.InvariantCulture)}"
+                : "[dim]Unknown[/]";
 
         overviewTable.AddRow(
             Markup.Escape(layer.Name),
-            $"[green]{Markup.Escape(layer.GeometryType)}[/]",
+            geometryDisplay,
             sridDisplay,
             layer.FeatureCount.ToString("N0", CultureInfo.InvariantCulture));
 

@@ -25,6 +25,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
     private readonly Action<Action> _uiDispatcher;
 
     private CancellationTokenSource? _uploadCts;
+    private string? _lastAutoFilledTableName;
 
     /// <summary>
     /// Initializes a new <see cref="MainWindowViewModel"/> with default production Core services.
@@ -65,6 +66,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ConnectionStringWatermark))]
+    [NotifyPropertyChangedFor(nameof(ExecutionSummaryText))]
     private DatabaseProvider _selectedProvider = DatabaseProvider.PostGis;
 
     [ObservableProperty]
@@ -77,10 +79,12 @@ public sealed partial class MainWindowViewModel : ObservableObject
     private bool _showConnectionString;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ExecutionSummaryText))]
     [NotifyCanExecuteChangedFor(nameof(StartUploadCommand))]
     private string _tableName = string.Empty;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ExecutionSummaryText))]
     private TableWriteMode _selectedMode = TableWriteMode.Create;
 
     [ObservableProperty]
@@ -104,7 +108,11 @@ public sealed partial class MainWindowViewModel : ObservableObject
     public ObservableCollection<LayerMetadata> Layers { get; } = [];
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasSelectedGeometry))]
+    [NotifyPropertyChangedFor(nameof(AreGeometryOptionsEnabled))]
+    [NotifyPropertyChangedFor(nameof(IsNonSpatialLayerSelected))]
     [NotifyPropertyChangedFor(nameof(LayerPreviewText))]
+    [NotifyPropertyChangedFor(nameof(ExecutionSummaryText))]
     private LayerMetadata? _selectedLayer;
 
     [ObservableProperty]
@@ -122,13 +130,31 @@ public sealed partial class MainWindowViewModel : ObservableObject
     [ObservableProperty]
     private int _batchSize = 5000;
 
+    /// <summary>
+    /// Gets a value indicating whether the currently selected layer contains geometry data.
+    /// </summary>
+    public bool HasSelectedGeometry => SelectedLayer?.HasGeometry == true;
+
+    /// <summary>
+    /// Gets a value indicating whether geometry-specific controls (Target SRID, auto-repair, spatial index) are enabled.
+    /// </summary>
+    public bool AreGeometryOptionsEnabled => !IsBusy && HasSelectedGeometry;
+
+    /// <summary>
+    /// Gets a value indicating whether a non-spatial (attribute-only) layer is currently selected.
+    /// </summary>
+    public bool IsNonSpatialLayerSelected => SelectedLayer is not null && !SelectedLayer.HasGeometry;
+
     public string LayerPreviewText => BuildLayerPreview(SelectedLayer);
+
+    public string ExecutionSummaryText => BuildExecutionSummary();
 
     // -------------------------------------------------------------------------
     // Execution & Logs Section
     // -------------------------------------------------------------------------
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(AreGeometryOptionsEnabled))]
     [NotifyCanExecuteChangedFor(nameof(TestConnectionCommand))]
     [NotifyCanExecuteChangedFor(nameof(StartUploadCommand))]
     [NotifyCanExecuteChangedFor(nameof(CancelUploadCommand))]
@@ -153,9 +179,26 @@ public sealed partial class MainWindowViewModel : ObservableObject
 
     partial void OnSelectedLayerChanged(LayerMetadata? value)
     {
-        if (value is not null && string.IsNullOrWhiteSpace(TableName))
+        if (value is null)
         {
-            TableName = value.Name;
+            return;
+        }
+
+        bool canAutoFill = string.IsNullOrWhiteSpace(TableName) ||
+                           string.Equals(TableName, _lastAutoFilledTableName, StringComparison.Ordinal);
+
+        if (canAutoFill)
+        {
+            string rawName = !string.IsNullOrWhiteSpace(value.Name)
+                ? value.Name
+                : Path.GetFileNameWithoutExtension(InputFilePath);
+
+            string sanitized = SanitizeToSnakeCase(rawName);
+            if (!string.IsNullOrEmpty(sanitized))
+            {
+                _lastAutoFilledTableName = sanitized;
+                TableName = sanitized;
+            }
         }
     }
 
@@ -196,9 +239,9 @@ public sealed partial class MainWindowViewModel : ObservableObject
     }
 
     /// <summary>
-    /// Inspects a selected spatial dataset file and populates discovered layers and schema preview.
+    /// Inspects a selected spatial or tabular dataset file and populates discovered layers and schema preview.
     /// </summary>
-    /// <param name="filePath">Local path to the spatial file chosen by the user.</param>
+    /// <param name="filePath">Local path to the file chosen by the user.</param>
     public async Task InspectSourceAsync(string filePath)
     {
         if (string.IsNullOrWhiteSpace(filePath))
@@ -233,15 +276,24 @@ public sealed partial class MainWindowViewModel : ObservableObject
 
             if (Layers.Count == 0)
             {
-                AppendLog("No spatial layers found in the selected dataset.");
+                AppendLog("No readable layers found in the selected dataset.");
             }
             else
             {
                 LayerMetadata first = Layers[0];
-                AppendLog(
-                    $"Found {Layers.Count} layer(s). Active layer '{first.Name}': " +
-                    $"{first.GeometryType}, SRID {(first.Srid?.ToString(CultureInfo.InvariantCulture) ?? "Unknown")}, " +
-                    $"{first.FeatureCount:N0} feature(s), {first.Fields.Count} column(s).");
+                if (!first.HasGeometry)
+                {
+                    AppendLog(
+                        $"Found {Layers.Count} layer(s). Active layer '{first.Name}': " +
+                        $"None (Attribute table only), SRID N/A, {first.FeatureCount:N0} row(s), {first.Fields.Count} column(s).");
+                }
+                else
+                {
+                    AppendLog(
+                        $"Found {Layers.Count} layer(s). Active layer '{first.Name}': " +
+                        $"{first.GeometryType}, SRID {(first.Srid?.ToString(CultureInfo.InvariantCulture) ?? "Unknown")}, " +
+                        $"{first.FeatureCount:N0} feature(s), {first.Fields.Count} column(s).");
+                }
             }
         }
         catch (Exception ex)
@@ -269,8 +321,10 @@ public sealed partial class MainWindowViewModel : ObservableObject
             return;
         }
 
+        bool isSpatial = SelectedLayer is null || SelectedLayer.HasGeometry;
         int? targetSrid = null;
-        if (!string.IsNullOrWhiteSpace(TargetSridText))
+
+        if (isSpatial && !string.IsNullOrWhiteSpace(TargetSridText))
         {
             if (!int.TryParse(TargetSridText.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedSrid) ||
                 parsedSrid <= 0)
@@ -290,8 +344,8 @@ public sealed partial class MainWindowViewModel : ObservableObject
             InputPath = InputFilePath,
             LayerName = SelectedLayer?.Name,
             TargetSrid = targetSrid,
-            FixInvalidGeometries = FixInvalidGeometries,
-            SkipSpatialIndex = SkipSpatialIndex,
+            FixInvalidGeometries = isSpatial && FixInvalidGeometries,
+            SkipSpatialIndex = !isSpatial || SkipSpatialIndex,
             ErrorLogPath = string.IsNullOrWhiteSpace(ErrorLogPath) ? null : ErrorLogPath.Trim(),
             BatchSize = effectiveBatchSize
         };
@@ -307,10 +361,13 @@ public sealed partial class MainWindowViewModel : ObservableObject
         IsProgressIndeterminate = expectedTotal <= 0;
         ProgressStatus = "Processed: 0 | Succeeded: 0 | Failed: 0 | 0.0 feat/s";
 
+        string tableModeNote = isSpatial
+            ? $"TargetSRID: {targetSrid?.ToString(CultureInfo.InvariantCulture) ?? "Source"}, AutoRepair: {options.FixInvalidGeometries}, SkipIndex: {options.SkipSpatialIndex}"
+            : "(table only — attributes only, spatial index skipped)";
+
         AppendLog(
             $"Starting upload -> Provider: {SelectedProvider}, Table: {TableName}, Mode: {SelectedMode}, " +
-            $"Layer: {options.LayerName ?? "(first)"}, TargetSRID: {targetSrid?.ToString(CultureInfo.InvariantCulture) ?? "Source"}, " +
-            $"AutoRepair: {FixInvalidGeometries}, SkipIndex: {SkipSpatialIndex}.");
+            $"Layer: {options.LayerName ?? "(first)"}, {tableModeNote}.");
 
         IProgress<UploadProgress> progressReporter = new CallbackProgress(update =>
         {
@@ -345,8 +402,9 @@ public sealed partial class MainWindowViewModel : ObservableObject
                 CultureInfo.InvariantCulture,
                 $"Processed: {summary.TotalFeatures:N0} | Succeeded: {summary.SucceededCount:N0} | Failed: {summary.FailedCount:N0} | {summary.AverageFeaturesPerSecond:N1} feat/s");
 
+            string completionSuffix = isSpatial ? string.Empty : " (table only)";
             AppendLog(
-                $"Upload completed in {summary.Duration:hh\\:mm\\:ss\\.fff}: " +
+                $"Upload completed{completionSuffix} in {summary.Duration:hh\\:mm\\:ss\\.fff}: " +
                 $"Total={summary.TotalFeatures:N0}, Succeeded={summary.SucceededCount:N0}, " +
                 $"Failed={summary.FailedCount:N0}, Avg={summary.AverageFeaturesPerSecond:N1} feat/s.");
 
@@ -405,21 +463,36 @@ public sealed partial class MainWindowViewModel : ObservableObject
             CultureInfo.InvariantCulture,
             $"Processed: {update.ProcessedCount:N0} | Succeeded: {update.SucceededCount:N0} | Failed: {update.FailedCount:N0} | {update.FeaturesPerSecond:N1} feat/s");
 
+    private string BuildExecutionSummary()
+    {
+        string targetDisplay = string.IsNullOrWhiteSpace(TableName) ? "(unspecified table)" : TableName.Trim();
+        string suffix = SelectedLayer is not null && !HasSelectedGeometry ? " (table only)" : string.Empty;
+        return $"Target: {SelectedProvider} -> {targetDisplay} [{SelectedMode}]{suffix}";
+    }
+
     private static string BuildLayerPreview(LayerMetadata? layer)
     {
         if (layer is null)
         {
-            return "Select a spatial dataset (.gpkg, .shp, .geojson, .csv) to preview its geometry type, SRID, feature count, and columns.";
+            return "Select a spatial or tabular dataset (.gpkg, .shp, .dbf, .geojson, .csv) to preview its geometry type, SRID, feature count, and columns.";
         }
 
-        string sridText = layer.Srid.HasValue
-            ? $"EPSG:{layer.Srid.Value.ToString(CultureInfo.InvariantCulture)}"
-            : "Unknown";
+        string geometryText = layer.HasGeometry
+            ? layer.GeometryType
+            : "None (Attribute table only)";
+
+        string sridText = !layer.HasGeometry
+            ? "N/A"
+            : layer.Srid.HasValue
+                ? $"EPSG:{layer.Srid.Value.ToString(CultureInfo.InvariantCulture)}"
+                : "Unknown";
+
+        string countLabel = layer.HasGeometry ? "Features" : "Rows";
 
         var sb = new StringBuilder();
         sb.AppendLine(string.Create(
             CultureInfo.InvariantCulture,
-            $"Geometry: {layer.GeometryType}   |   SRID: {sridText}   |   Features: {layer.FeatureCount:N0}"));
+            $"Geometry: {geometryText}   |   SRID: {sridText}   |   {countLabel}: {layer.FeatureCount:N0}"));
 
         if (layer.Fields.Count == 0)
         {
@@ -433,6 +506,49 @@ public sealed partial class MainWindowViewModel : ObservableObject
         }
 
         return sb.ToString();
+    }
+
+    internal static string SanitizeToSnakeCase(string? rawName)
+    {
+        if (string.IsNullOrWhiteSpace(rawName))
+        {
+            return string.Empty;
+        }
+
+        string trimmed = Path.GetFileNameWithoutExtension(rawName.Trim());
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            trimmed = rawName.Trim();
+        }
+
+        var sb = new StringBuilder(trimmed.Length + 8);
+        bool previousWasUnderscore = false;
+
+        for (int i = 0; i < trimmed.Length; i++)
+        {
+            char c = trimmed[i];
+            if (char.IsLetterOrDigit(c))
+            {
+                if (char.IsUpper(c) &&
+                    i > 0 &&
+                    !previousWasUnderscore &&
+                    (char.IsLower(trimmed[i - 1]) ||
+                     (i + 1 < trimmed.Length && char.IsLower(trimmed[i + 1]) && char.IsUpper(trimmed[i - 1]))))
+                {
+                    sb.Append('_');
+                }
+
+                sb.Append(char.ToLowerInvariant(c));
+                previousWasUnderscore = false;
+            }
+            else if (sb.Length > 0 && !previousWasUnderscore)
+            {
+                sb.Append('_');
+                previousWasUnderscore = true;
+            }
+        }
+
+        return sb.ToString().Trim('_');
     }
 
     private static ISpatialBulkWriter CreateDefaultWriter(DatabaseProvider provider) =>
